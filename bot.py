@@ -17,10 +17,10 @@ PORT = int(os.getenv("PORT", "8080"))
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
 
 user_state = {}
 client = httpx.AsyncClient(timeout=120)
+picked_model = None
 
 SYSTEM_PROMPT = """You are an expert web designer and developer.
 Create a complete, modern, professional, responsive Arabic RTL website in a SINGLE index.html file.
@@ -29,13 +29,41 @@ Make the design stunning, modern, fast, and mobile-friendly.
 Return ONLY raw HTML code starting with <!doctype html>. No markdown, no explanations."""
 
 
+async def pick_groq_model() -> str:
+    global picked_model
+    if picked_model:
+        return picked_model
+    r = await client.get(
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {GROQ_KEY}"},
+    )
+    if r.status_code >= 400:
+        raise RuntimeError(f"models error {r.status_code}: {r.text[:200]}")
+    models = [m["id"] for m in r.json().get("data", [])]
+    preferred = [
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.1-8b-instant",
+    ]
+    for p in preferred:
+        if p in models:
+            picked_model = p
+            return p
+    if models:
+        picked_model = models[0]
+        return picked_model
+    raise RuntimeError("No models available")
+
+
 async def groq_generate(desc: str) -> str:
+    model = await pick_groq_model()
     headers = {
         "Authorization": f"Bearer {GROQ_KEY}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": GROQ_MODEL,
+        "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"وصف الموقع: {desc}"},
@@ -43,7 +71,8 @@ async def groq_generate(desc: str) -> str:
         "temperature": 0.3,
     }
     r = await client.post(GROQ_URL, headers=headers, json=payload)
-    r.raise_for_status()
+    if r.status_code >= 400:
+        raise RuntimeError(f"API {r.status_code}: {r.text[:250]}")
     text = r.json()["choices"][0]["message"]["content"]
     text = re.sub(r"^```html\s*", "", text.strip())
     text = re.sub(r"^```\s*", "", text)
@@ -51,30 +80,10 @@ async def groq_generate(desc: str) -> str:
     return text.strip()
 
 
-async def deploy_vercel(html: str, name: str) -> str:
-    if not VERCEL_TOKEN:
-        raise RuntimeError("VERCEL_TOKEN مش موجود في .env")
-    headers = {"Authorization": f"Bearer {VERCEL_TOKEN}"}
-    payload = {
-        "name": re.sub(r"[^a-z0-9-]", "", name.lower()) or "kanha-site",
-        "files": [{"file": "index.html", "data": html}],
-        "projectSettings": {"framework": None},
-    }
-    r = await client.post(
-        "https://api.vercel.com/v13/deployments",
-        headers=headers,
-        json=payload,
-    )
-    if r.status_code >= 400:
-        raise RuntimeError(r.text[:300])
-    data = r.json()
-    return "https://" + data["url"]
-
-
 async def tg_send(chat_id: int, text: str):
     await client.post(
         f"{TG_API}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
+        json={"chat_id": chat_id, "text": text},
     )
 
 
@@ -90,13 +99,13 @@ async def handle_update(upd: dict):
     if text in ("/start", "/help"):
         await tg_send(
             chat_id,
-            "أهلاً يا كانها.\nاكتب /new وبعدها ابعت وصف الموقع اللي عايزه، وهعمله وأنشره وأبعتلك الرابط.",
+            "أهلاً يا كانها.\nاكتب /new وبعدها ابعت وصف الموقع اللي عايزه.",
         )
         return
 
     if text == "/new":
         user_state[chat_id] = "waiting_desc"
-        await tg_send(chat_id, "تمام. ابعت وصف الموقع بالتفصيل (مثلاً: موقع لمطعم مشويات...).")
+        await tg_send(chat_id, "تمام. ابعت وصف الموقع بالتفصيل.")
         return
 
     if user_state.get(chat_id) == "waiting_desc":
@@ -104,11 +113,9 @@ async def handle_update(upd: dict):
         await tg_send(chat_id, "جاري بناء الموقع... استنى ثواني.")
         try:
             html = await groq_generate(text)
-            await tg_send(chat_id, "جاري النشر...")
-            url = await deploy_vercel(html, f"site-{chat_id}")
-            await tg_send(chat_id, f"تم ✓\n{url}")
+            await tg_send(chat_id, "تم توليد الكود ✓")
         except Exception as e:
-            await tg_send(chat_id, f"حصل خطأ: {str(e)[:200]}")
+            await tg_send(chat_id, f"حصل خطأ: {str(e)[:250]}")
         return
 
     await tg_send(chat_id, "اكتب /new عشان تعمل موقع جديد.")
